@@ -1,0 +1,92 @@
+name: Mirror Archive to GitHub Releases
+
+on:
+  push:
+    paths:
+      - '.github/workflows/mirror.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  SRC_BASE: "https://carried-downloadable-fought-worldwide.trycloudflare.com/015266c84605a2052ffcb2282a847660"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release v1 and upload manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view v1 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create v1 --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Audio Pack v1" --notes "Temporary archive mirror"
+          fi
+          curl -fsSL "$SRC_BASE/files.txt" -o /tmp/files.txt
+          curl -fsSL "$SRC_BASE/sha256sums.txt" -o /tmp/sha256sums.txt
+          gh release upload v1 /tmp/files.txt /tmp/sha256sums.txt --repo "${{ github.repository }}" --clobber
+
+  mirror:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        part: ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"]
+    steps:
+      - name: Pull, verify SHA256, and upload music_part_${{ matrix.part }}.tar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          F: "music_part_${{ matrix.part }}.tar"
+        run: |
+          mkdir -p /tmp/m
+          curl -fsSL "$SRC_BASE/sha256sums.txt" -o /tmp/m/sha256sums.txt
+          curl -fL --retry 6 --retry-delay 3 -C - -o "/tmp/m/$F" "$SRC_BASE/$F"
+          (cd /tmp/m && grep "  $F$" sha256sums.txt | sha256sum -c -)
+          ls -lh "/tmp/m/$F"
+          sleep $((RANDOM % 6))
+          for attempt in 1 2 3 4 5; do
+            if gh release upload v1 "/tmp/m/$F" --repo "${{ github.repository }}" --clobber; then
+              echo "Uploaded $F"
+              exit 0
+            fi
+            sleep $((attempt * 5 + RANDOM % 4))
+          done
+          exit 1
+
+  verify:
+    needs: [mirror]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all 10 release assets anonymously and close old relay
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BASE="https://github.com/${{ github.repository }}/releases/download/v1"
+          OK=0
+          {
+            echo "# GitHub Releases Mirror Ready"
+            echo ""
+            echo "- **Base URL**: \`$BASE\`"
+            echo ""
+            echo "| File | Status | Bytes |"
+            echo "|---|---|---:|"
+            for f in files.txt sha256sums.txt music_part_01.tar music_part_02.tar music_part_03.tar music_part_04.tar music_part_05.tar music_part_06.tar music_part_07.tar music_part_08.tar music_part_09.tar music_part_10.tar; do
+              hdr=$(curl -fsSI -L -m 15 "$BASE/$f" | tr -d '\r')
+              code=$(echo "$hdr" | grep -i '^HTTP/' | tail -n1 | awk '{print $2}')
+              sz=$(echo "$hdr" | grep -i '^content-length:' | tail -n1 | awk '{print $2}')
+              echo "| \`$f\` | $code | ${sz:-0} |"
+              if [ "$code" = "200" ]; then OK=$((OK+1)); fi
+            done
+            echo ""
+            echo "Verified **$OK / 12** assets anonymously via GitHub Releases CDN."
+          } > /tmp/mirror_ready.md
+          cat /tmp/mirror_ready.md
+          gh issue create --repo "${{ github.repository }}" --title "mirror-ready" --body-file /tmp/mirror_ready.md
+          if [ "$OK" = "12" ]; then
+            curl -fsS -m 10 "$SRC_BASE/done" || true
+          fi
